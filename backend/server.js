@@ -236,7 +236,7 @@ app.post('/api/import/salaires', upload.single('file'), async (req, res) => {
               (fk_salary, fk_user, datep, datev, amount, fk_typepayment, num_payment, entity, fk_user_author)
               VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)
             `, [salaryId, doliUser.id, dateReglement, dateReglement, p.montant, 6, `REG-${row.ref_salaire}`])
-            
+
               console.log(`💰 Règlement SQL créé: ${p.montant}€ le ${p.date}`)
             } catch (e) {
               console.warn(`⚠️ Erreur règlement SQL: ${e.message}`)
@@ -273,7 +273,7 @@ app.post('/api/import/salaires', upload.single('file'), async (req, res) => {
 // const pool = require('./mysql')
 
 app.get('/api/salaries', async (req, res) => {
-  const { nom, genre } = req.query
+  const { nom, genre, identifiant, etat } = req.query
 
   let query = `
     SELECT 
@@ -300,18 +300,20 @@ app.get('/api/salaries', async (req, res) => {
     query += ` AND u.gender = ?`
     params.push(genre === 'homme' ? 'man' : 'woman')
   }
+  if (identifiant) {
+    query += ` AND u.login LIKE ?`
+    params.push(`%${identifiant}%`)
+  }
 
   query += ` GROUP BY u.rowid ORDER BY u.lastname`
 
   try {
     const [rows] = await pool.execute(query, params)
-    
-    // Normaliser le genre pour l'affichage
     const data = rows.map(r => ({
       ...r,
-      genre: r.genre === 'man' ? 'homme' : r.genre === 'woman' ? 'femme' : r.genre
+      genre: r.genre === 'man' ? 'homme' : r.genre === 'woman' ? 'femme' : r.genre,
+      total_salaire: parseFloat(r.total_salaire)
     }))
-    
     res.json(data)
   } catch (e) {
     console.error(e)
@@ -319,29 +321,33 @@ app.get('/api/salaries', async (req, res) => {
   }
 })
 
-// Salaires par genre
-// app.get('/api/dashboard/salaires-par-genre', (req, res) => {
-//   const data = db.prepare(`
-//     SELECT e.genre, SUM(s.montant) as total, COUNT(s.id) as nombre
-//     FROM salaires s
-//     JOIN employes e ON s.ref_employe = e.ref_employe
-//     GROUP BY e.genre
-//   `).all()
-//   res.json(data)
-// })
+// Route — détail d'un salarié avec ses salaires
+app.get('/api/salaries/:id', async (req, res) => {
+  const { id } = req.params
 
-// // Salaires par mois
-// app.get('/api/dashboard/salaires-par-mois', (req, res) => {
-//   const data = db.prepare(`
-//     SELECT 
-//       substr(date_debut, 4, 2) || '/' || substr(date_debut, 7, 4) as mois,
-//       SUM(montant) as total
-//     FROM salaires
-//     GROUP BY mois
-//     ORDER BY substr(date_debut, 7, 4), substr(date_debut, 4, 2)
-//   `).all()
-//   res.json(data)
-// })
+  try {
+    const [users] = await pool.execute(
+      `SELECT rowid, lastname, gender, login, weeklyhours FROM llx_user WHERE rowid = ?`,
+      [id]
+    )
+    if (users.length === 0) {
+      return res.status(404).json({ success: false, message: 'Employé non trouvé' })
+    }
+
+    const [salaries] = await pool.execute(
+      `SELECT rowid, label, datesp, dateep, amount, paye 
+       FROM llx_salary WHERE fk_user = ? ORDER BY datesp DESC`,
+      [id]
+    )
+
+    const employe = users[0]
+    employe.genre = employe.gender === 'man' ? 'homme' : 'femme'
+
+    res.json({ employe, salaires: salaries })
+  } catch (e) {
+    res.status(500).json({ success: false, message: e.message })
+  }
+})
 
 app.get('/api/dashboard/salaires-par-genre', async (req, res) => {
   try {

@@ -61,7 +61,8 @@ README
 licence
 7. Lier ton projet local au dépôt GitHub
 GitHub te donnera une URL :
-git remote add origin https://github.com/ton-user/mon-projet.git
+<!-- git remote add origin https://github.com/ton-user/mon-projet.git -->
+git remote add origin https://github.com/Fenitral/new_app_dolibarr.git
 8. Choisir la branche principale
 git branch -M main
 9. Envoyer sur GitHub
