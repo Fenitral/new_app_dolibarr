@@ -24,19 +24,10 @@ app.use(cors())
 app.use(express.json())
 
 // Route reset
+// Route reset nettoyée sans SQLite
 app.post('/api/reset', async (req, res) => {
   try {
-    // 1. Vider SQLite
-    db.exec(`
-      DELETE FROM employes;
-      DELETE FROM salaires;
-      DELETE FROM produits;
-      DELETE FROM conges;
-      DELETE FROM notes_frais;
-    `)
-    console.log('SQLite vidé.')
-
-    // 2. Supprimer dans Dolibarr
+    // 1. Suppression dans Dolibarr (via la fonction globale existante)
     await resetDolibarr()
 
     res.json({ success: true, message: 'Données réinitialisées.' })
@@ -144,77 +135,49 @@ app.post('/api/import/salaires', upload.single('file'), async (req, res) => {
 
     const results = { sqlite: 0, dolibarr: 0, errors: [] }
 
-    const insertStmt = db.prepare(`
-      INSERT INTO salaires (ref_salaire, ref_employe, date_debut, date_fin, montant, paiement)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `)
-
     for (const row of records) {
-      // 1. Insérer dans SQLite
-      insertStmt.run(
-        parseInt(row.ref_salaire),
-        parseInt(row.ref_employe),
-        row.date_debut,
-        row.date_fin,
-        parseFloat(row.montant),
-        row.paiement || ''
-      )
-      results.sqlite++
-
-      // 2. Trouver l'ID Dolibarr de l'employé via son ref_employe
       try {
-        // Récupérer la liste des users pour trouver le bon
+        // 1. Trouver l'identifiant dans SQLite
         const empRef = parseInt(row.ref_employe)
-        const empRow = db.prepare(
-          'SELECT identifiant FROM employes WHERE ref_employe = ?'
-        ).get(empRef)
+        const empRow = db.prepare('SELECT identifiant FROM employes WHERE ref_employe = ?').get(empRef)
 
         if (!empRow) {
-          results.errors.push(`ref_employe ${empRef}: employé non trouvé dans SQLite`)
+          results.errors.push(`ref_employe ${empRef}: non trouvé dans SQLite`)
           continue
         }
 
-        // Chercher l'user dans Dolibarr par login
-        const usersRes = await api.get(`/users?limit=100`)
-        const users = usersRes.data
-        const doliUser = users.find(u => u.login === empRow.identifiant)
-
-        if (!doliUser) {
-          results.errors.push(`${empRow.identifiant}: non trouvé dans Dolibarr`)
+        // 2. Trouver le VRAI rowid SQL de l'utilisateur dans Dolibarr via MySQL (Évite le bug SuperAdmin)
+        const [uRows] = await pool.execute('SELECT rowid FROM llx_user WHERE login = ?', [empRow.identifiant])
+        if (uRows.length === 0) {
+          results.errors.push(`${empRow.identifiant}: non trouvé dans la base MySQL Dolibarr`)
           continue
         }
+        const doliUserId = uRows[0].rowid
 
-        // Convertir les dates DD/MM/YYYY → timestamp Unix
+        // Convertir les dates DD/MM/YYYY
         function toTimestamp(dateStr) {
           const [d, m, y] = dateStr.split('/')
-          return Math.floor(new Date(`${y}-${m}-${d}`).getTime() / 1000)
+          const fullYear = y.length === 2 ? `20${y}` : y
+          return Math.floor(new Date(`${fullYear}-${m}-${d}`).getTime() / 1000)
         }
 
         const paiements = parsePaiements(row.paiement)
         const montantPaye = paiements.reduce((sum, p) => sum + p.montant, 0)
         const montantTotal = parseFloat(row.montant)
 
-        // Déterminer l'état (1 = entièrement payé, 2 = partiellement payé, 0 = impayé)
-        let etat = 0
-        if (montantPaye >= montantTotal) etat = 1
-        else if (montantPaye > 0) etat = 2
+        // Déterminer l'état Dolibarr
+        let doliStatut = 0 // Impayé
+        let doliPaye = 0
+        if (montantPaye >= montantTotal && montantTotal > 0) {
+          doliStatut = 2 // Payé
+          doliPaye = 1
+        } else if (montantPaye > 0) {
+          doliStatut = 1 // Règlement commencé
+        }
 
-        // ← LOGS DE VÉRIFICATION
-        const etatLabel = etat === 1 ? '✅ PAYÉE' : etat === 2 ? '⚠️ PARTIELLEMENT PAYÉE' : '❌ NON PAYÉE'
-        console.log(`
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-        📋 Salaire ref ${row.ref_salaire}
-          Employé    : ref_employe=${row.ref_employe}
-          Montant    : ${montantTotal} €
-          Montant payé : ${montantPaye} €
-          Reste      : ${(montantTotal - montantPaye).toFixed(2)} €
-          État       : ${etatLabel}
-          Paiements  : ${JSON.stringify(paiements)}
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`)
-
-        // Créer le salaire dans Dolibarr
+        // Créer le salaire lié au BON utilisateur
         const salaryPayload = {
-          fk_user: doliUser.id,
+          fk_user: doliUserId, // Utilisation de l'ID récupéré en base
           datesp: toTimestamp(row.date_debut),
           dateep: toTimestamp(row.date_fin),
           amount: montantTotal,
@@ -224,46 +187,43 @@ app.post('/api/import/salaires', upload.single('file'), async (req, res) => {
         const salaryRes = await api.post('/salaries', salaryPayload)
         const salaryId = salaryRes.data
 
-        // Insérer les règlements directement en base MySQL (l'API Dolibarr ne fonctionne pas pour ça)
+        // Insérer les règlements et forcer les dates pour le graphique de règlement
         if (paiements.length > 0) {
           for (const p of paiements) {
             try {
               const [d, m, y] = p.date.split('/')
-              const dateReglement = `20${y}-${m}-${d}`
+              const fullYear = y.length === 2 ? `20${y}` : y
+              const dateReglement = `${fullYear}-${m}-${d}`
 
-               await pool.execute(`
-              INSERT INTO llx_payment_salary 
-              (fk_salary, fk_user, datep, datev, amount, fk_typepayment, num_payment, entity, fk_user_author)
-              VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)
-            `, [salaryId, doliUser.id, dateReglement, dateReglement, p.montant, 6, `REG-${row.ref_salaire}`])
+              // On remplit minutieusement tous les champs pour que le Dashboard Dolibarr et le tien captent la ligne
+              await pool.execute(`
+                INSERT INTO llx_payment_salary 
+                (fk_salary, fk_user, datep, datev, datec, amount, fk_typepayment, num_payment, entity, fk_user_author)
+                VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, 1, 1)
+              `, [salaryId, doliUserId, dateReglement, dateReglement, p.amount || p.montant, 6, `REG-${row.ref_salaire}`])
 
-              console.log(`💰 Règlement SQL créé: ${p.montant}€ le ${p.date}`)
+              console.log(`💰 Règlement inséré en base pour Salaire ${salaryId}`)
             } catch (e) {
               console.warn(`⚠️ Erreur règlement SQL: ${e.message}`)
             }
           }
-
-          try {
-            await pool.execute(`UPDATE llx_salary SET paye = ? WHERE rowid = ?`, [etat === 1 ? 1 : 0, salaryId])
-          } catch (e) {
-            console.warn(`⚠️ Erreur update statut: ${e.message}`)
-          }
         }
-        // ========================================================
+
+        // Forcer le couplage des statuts pour l'affichage visuel
+        await pool.execute(
+          `UPDATE llx_salary SET paye = ?, fk_statut = ?, fk_user = ? WHERE rowid = ?`,
+          [doliPaye, doliStatut, doliUserId, salaryId]
+        )
 
         results.dolibarr++
-        console.log(`✅ Salaire traité pour ref_employe=${row.ref_employe} montant=${row.montant} (État Dolibarr: ${etat})`)
-
       } catch (e) {
         const msg = e.response?.data?.error?.message || e.message
-        console.warn(`⚠️ Erreur Dolibarr salaire ${row.ref_salaire}: ${msg}`, e.response?.status, e.response?.data, e.message, e.code)
         results.errors.push(`Salaire ${row.ref_salaire}: ${msg}`)
       }
     }
 
     fs.unlinkSync(req.file.path)
     res.json({ success: true, results })
-
   } catch (error) {
     console.error(error)
     res.status(500).json({ success: false, message: error.message })
@@ -273,7 +233,7 @@ app.post('/api/import/salaires', upload.single('file'), async (req, res) => {
 // const pool = require('./mysql')
 
 app.get('/api/salaries', async (req, res) => {
-  const { nom, genre, identifiant, etat } = req.query
+  const { nom, genre, identifiant } = req.query
 
   let query = `
     SELECT 
@@ -288,7 +248,6 @@ app.get('/api/salaries', async (req, res) => {
     LEFT JOIN llx_salary s ON u.rowid = s.fk_user
     WHERE u.employee = 1
       AND u.statut = 1
-      AND u.entity = 1
   `
   const params = []
 
@@ -305,13 +264,13 @@ app.get('/api/salaries', async (req, res) => {
     params.push(`%${identifiant}%`)
   }
 
-  query += ` GROUP BY u.rowid ORDER BY u.lastname`
+  query += ` GROUP BY u.rowid, u.lastname, u.gender, u.login, u.weeklyhours ORDER BY u.lastname`
 
   try {
     const [rows] = await pool.execute(query, params)
     const data = rows.map(r => ({
       ...r,
-      genre: r.genre === 'man' ? 'homme' : r.genre === 'woman' ? 'femme' : r.genre,
+      genre: r.genre === 'man' || r.genre === 'homme' ? 'homme' : 'femme',
       total_salaire: parseFloat(r.total_salaire)
     }))
     res.json(data)
@@ -353,16 +312,21 @@ app.get('/api/dashboard/salaires-par-genre', async (req, res) => {
   try {
     const [rows] = await pool.execute(`
       SELECT 
-        CASE u.gender WHEN 'man' THEN 'homme' WHEN 'woman' THEN 'femme' ELSE u.gender END as genre,
+        CASE 
+          WHEN LOWER(u.gender) IN ('man', 'homme') THEN 'homme' 
+          WHEN LOWER(u.gender) IN ('woman', 'femme') THEN 'femme' 
+          ELSE 'homme' 
+        END as genre,
         SUM(s.amount) as total,
         COUNT(s.rowid) as nombre
       FROM llx_salary s
       JOIN llx_user u ON s.fk_user = u.rowid
       WHERE u.employee = 1
-      GROUP BY u.gender
+      GROUP BY 1
     `)
     res.json(rows)
   } catch (e) {
+    console.error(e)
     res.status(500).json({ success: false, message: e.message })
   }
 })

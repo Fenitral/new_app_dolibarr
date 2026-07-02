@@ -67,25 +67,29 @@ async function deleteEmployesImportes() {
 async function resetDolibarr() {
   console.log('🔄 Reset Dolibarr en cours...')
 
+  // 1. Règlements en premier (table fille de llx_salary)
   try {
     await pool.execute(`DELETE FROM llx_payment_salary`)
-    console.log('✅ Règlements salaires supprimés (SQL)')
+    console.log('✅ Règlements supprimés')
   } catch (e) {
-    console.warn('⚠️ Erreur suppression règlements:', e.message)
+    console.warn('⚠️ Erreur règlements:', e.message)
   }
 
+  // 2. Salaires ensuite (table fille de llx_user)
   try {
     await pool.execute(`DELETE FROM llx_salary`)
-    console.log('✅ Salaires supprimés (SQL)')
+    console.log('✅ Salaires supprimés')
   } catch (e) {
-    console.warn('⚠️ Erreur suppression salaires:', e.message)
+    console.warn('⚠️ Erreur salaires:', e.message)
   }
 
+  // 3. Autres modules via API (plus de contraintes)
   await deleteAll('expensereports')
   await deleteAll('holidays')
   await deleteAll('products')
   await deleteAll('warehouses')
 
+  // 4. Employés en dernier (plus rien ne les bloque)
   await deleteEmployesImportes()
 
   console.log('✅ Reset Dolibarr terminé.')
